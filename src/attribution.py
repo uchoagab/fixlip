@@ -1,6 +1,6 @@
 from functools import lru_cache
 import math
-from typing import Union
+from typing import Sequence, Union
 
 import numpy as np
 import torch
@@ -181,15 +181,54 @@ def get_attribution_map(
     return attribution.astype(np.float32)
 
 
+def _resolve_region_ids(
+    mask: np.ndarray,
+    n_regioes: int | None = None,
+    region_ids: Sequence[int] | None = None,
+    *,
+    include_background: bool = False,
+) -> tuple[int, ...]:
+    available_ids = tuple(sorted(int(region_id) for region_id in np.unique(mask)))
+    object_ids = tuple(region_id for region_id in available_ids if region_id != 0)
+
+    if region_ids is None:
+        selected_ids = object_ids
+    else:
+        selected_ids = tuple(sorted(int(region_id) for region_id in region_ids))
+        if len(set(selected_ids)) != len(selected_ids):
+            raise ValueError("region_ids must not contain duplicates")
+        unavailable_ids = set(selected_ids).difference(available_ids)
+        if unavailable_ids:
+            raise ValueError(
+                f"region_ids contains IDs absent from mask_array: "
+                f"{sorted(unavailable_ids)}"
+            )
+
+    selected_object_ids = tuple(
+        region_id for region_id in selected_ids if region_id != 0
+    )
+    if n_regioes is not None and n_regioes != len(selected_object_ids):
+        raise ValueError(
+            f"n_regioes ({n_regioes}) must match the "
+            f"{len(selected_object_ids)} selected non-background region IDs"
+        )
+
+    if include_background and 0 in available_ids and 0 not in selected_ids:
+        return (0, *selected_ids)
+    return selected_ids
+
+
 def calcular_phi_base(
     image_pil: Image.Image,
     text: str,
     mask_array: np.ndarray,
-    n_regioes: int,
+    n_regioes: int | None = None,
     device: Union[str, torch.device] = "cpu",
+    *,
+    region_ids: Sequence[int] | None = None,
 ) -> np.ndarray:
-    """Compute mean normalized saliency for each semantic region."""
-    if n_regioes < 0:
+    """Compute normalized saliency means in the order of the selected region IDs."""
+    if n_regioes is not None and n_regioes < 0:
         raise ValueError("n_regioes must be non-negative")
 
     mask = np.asarray(mask_array)
@@ -198,12 +237,17 @@ def calcular_phi_base(
     if mask.shape != (224, 224):
         raise ValueError("mask_array must have shape (224, 224)")
 
+    selected_region_ids = _resolve_region_ids(
+        mask,
+        n_regioes,
+        region_ids,
+    )
     attribution_map = get_attribution_map(image_pil, text, device=device)
-    phi_base = np.zeros(n_regioes, dtype=np.float32)
+    phi_base = np.zeros(len(selected_region_ids), dtype=np.float32)
 
-    for region_id in range(1, n_regioes + 1):
+    for index, region_id in enumerate(selected_region_ids):
         region_pixels = mask == region_id
         if np.any(region_pixels):
-            phi_base[region_id - 1] = float(attribution_map[region_pixels].mean())
+            phi_base[index] = float(attribution_map[region_pixels].mean())
 
     return phi_base

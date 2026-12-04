@@ -1,13 +1,13 @@
 from collections.abc import Sequence
 from itertools import combinations
 import random
-from typing import Union
+from typing import Mapping, Union
 
 import numpy as np
 import torch
 from PIL import Image
 
-from .attribution import _load_clip
+from .attribution import _load_clip, _resolve_region_ids
 
 
 def compute_mask_similarity(
@@ -17,7 +17,7 @@ def compute_mask_similarity(
     visible_regions: Sequence[int],
     device: Union[str, torch.device] = "cpu",
 ) -> float:
-    """Return CLIP cosine similarity for an image with only selected regions visible."""
+    """Return CLIP similarity, keeping background pixels visible in every coalition."""
     device_name = str(device)
     if device_name.startswith("cuda") and not torch.cuda.is_available():
         raise RuntimeError(f"Requested device '{device_name}', but CUDA is unavailable")
@@ -32,7 +32,16 @@ def compute_mask_similarity(
             f"({image.height}x{image.width})"
         )
 
-    visible_mask = np.isin(mask, tuple(int(region_id) for region_id in visible_regions))
+    selected_region_ids = tuple(int(region_id) for region_id in visible_regions)
+    unavailable_ids = set(selected_region_ids).difference(
+        int(region_id) for region_id in np.unique(mask)
+    )
+    if unavailable_ids:
+        raise ValueError(
+            f"visible_regions contains IDs absent from mask_array: "
+            f"{sorted(unavailable_ids)}"
+        )
+    visible_mask = (mask == 0) | np.isin(mask, selected_region_ids)
     masked_pixels = np.asarray(image).copy()
     masked_pixels[~visible_mask] = 0
     masked_image = Image.fromarray(masked_pixels)
@@ -53,8 +62,14 @@ def predict_mask_similarity(
     M: np.ndarray,
     visible_regions: Sequence[int],
     phi_0: float = 0.0,
+    max_order: int = 2,
+    triple_coefficients: Mapping[tuple[int, int, int], float] | None = None,
+    coefficient_region_ids: Sequence[int] | None = None,
 ) -> float:
-    """Predict mask similarity with the requested additive attribution approximation."""
+    """Predict mask similarity using fitted terms up to interaction order three."""
+    if max_order not in (1, 2, 3):
+        raise ValueError("max_order must be 1, 2, or 3")
+
     phi = np.asarray(phi_base, dtype=np.float64)
     matrix = np.asarray(M, dtype=np.float64)
     if phi.ndim != 1:
@@ -63,15 +78,46 @@ def predict_mask_similarity(
         raise ValueError("M must be a square matrix matching the size of phi_base")
 
     region_ids = tuple(dict.fromkeys(int(region_id) for region_id in visible_regions))
-    if any(region_id < 1 or region_id > phi.size for region_id in region_ids):
-        raise ValueError("visible region IDs must be between 1 and len(phi_base)")
-
-    indices = np.asarray([region_id - 1 for region_id in region_ids], dtype=int)
-    regional_sum = float(phi[indices].sum()) if indices.size else 0.0
-    interaction_sum = (
-        float(matrix[np.ix_(indices, indices)].sum()) if indices.size else 0.0
+    fitted_region_ids = (
+        tuple(int(region_id) for region_id in coefficient_region_ids)
+        if coefficient_region_ids is not None
+        else tuple(range(1, phi.size + 1))
     )
-    return float(phi_0 + regional_sum + interaction_sum)
+    if len(fitted_region_ids) != phi.size:
+        raise ValueError(
+            "coefficient_region_ids must have one ID for each fitted coefficient"
+        )
+    if len(set(fitted_region_ids)) != len(fitted_region_ids):
+        raise ValueError("coefficient_region_ids must not contain duplicates")
+    coefficient_indices = {
+        region_id: index for index, region_id in enumerate(fitted_region_ids)
+    }
+    missing_ids = set(region_ids).difference(coefficient_indices)
+    if missing_ids:
+        raise ValueError(
+            f"visible region IDs have no fitted coefficients: {sorted(missing_ids)}"
+        )
+
+    indices = np.asarray(
+        [coefficient_indices[region_id] for region_id in region_ids],
+        dtype=int,
+    )
+    regional_sum = float(phi[indices].sum()) if indices.size else 0.0
+    prediction = float(phi_0 + regional_sum)
+
+    if max_order >= 2 and indices.size:
+        prediction += float(matrix[np.ix_(indices, indices)].sum())
+
+    if max_order >= 3:
+        if triple_coefficients is None and len(region_ids) >= 3:
+            raise ValueError("triple_coefficients are required when max_order is 3")
+        if triple_coefficients is not None:
+            prediction += sum(
+                float(triple_coefficients.get(triple, 0.0))
+                for triple in combinations(sorted(region_ids), 3)
+            )
+
+    return float(prediction)
 
 
 def quadratic_difference(v_real: float, v_pred: float) -> float:
@@ -83,12 +129,27 @@ def calibrate_coefficients(
     image_pil: Image.Image,
     text: str,
     mask_array: np.ndarray,
-    n_regioes: int,
+    n_regioes: int | None = None,
     device: Union[str, torch.device] = "cpu",
-) -> tuple[float, np.ndarray, np.ndarray]:
-    """Fit CLIP scores; split each unordered pair effect across symmetric matrix cells."""
-    if n_regioes < 0:
+    max_order: int = 2,
+    *,
+    region_ids: Sequence[int] | None = None,
+) -> (
+    tuple[float, np.ndarray, np.ndarray]
+    | tuple[float, np.ndarray, np.ndarray, dict[tuple[int, int, int], float]]
+):
+    """Fit CLIP scores up to third-order interactions.
+
+    Background region 0 is included as a fitted player when present in the mask.
+    Returned effects and matrix rows follow (0, *region_ids) when background is
+    present, and follow region_ids otherwise.
+    For max_order 1 or 2, return (intercept, regional effects, pair matrix).
+    For max_order 3, append a mapping of unordered region triples to effects.
+    """
+    if n_regioes is not None and n_regioes < 0:
         raise ValueError("n_regioes must be non-negative")
+    if max_order not in (1, 2, 3):
+        raise ValueError("max_order must be 1, 2, or 3")
 
     mask = np.asarray(mask_array)
     if mask.ndim != 2:
@@ -99,29 +160,35 @@ def calibrate_coefficients(
             f"({image_pil.height}x{image_pil.width})"
         )
 
-    region_ids = tuple(
-        int(region_id)
-        for region_id in np.unique(mask)
-        if int(region_id) != 0
+    requested_region_ids = _resolve_region_ids(
+        mask,
+        n_regioes,
+        region_ids,
     )
-    if not region_ids:
+    object_region_ids = tuple(
+        region_id for region_id in requested_region_ids if region_id != 0
+    )
+    if not object_region_ids:
         raise ValueError("mask_array must contain at least one non-background region")
-    if len(region_ids) != n_regioes:
-        raise ValueError(
-            f"n_regioes ({n_regioes}) must match the {len(region_ids)} "
-            "non-background region IDs in mask_array"
-        )
+    player_region_ids = _resolve_region_ids(
+        mask,
+        region_ids=requested_region_ids,
+        include_background=True,
+    )
 
-    region_pairs = tuple(combinations(region_ids, 2))
-    if n_regioes > 6:
-        sample_size = min(30, (1 << len(region_ids)) - 1)
+    region_subsets = {
+        order: tuple(combinations(player_region_ids, order))
+        for order in range(1, max_order + 1)
+    }
+    if len(object_region_ids) > 6:
+        sample_size = min(30, (1 << len(player_region_ids)) - 1)
         rng = random.Random(0)
         sampled_subsets: list[tuple[int, ...]] = []
         seen_subsets: set[tuple[int, ...]] = set()
         while len(sampled_subsets) < sample_size:
             subset = tuple(
                 region_id
-                for region_id in region_ids
+                for region_id in player_region_ids
                 if rng.getrandbits(1)
             )
             if subset and subset not in seen_subsets:
@@ -131,18 +198,40 @@ def calibrate_coefficients(
     else:
         visible_subsets = [
             subset
-            for subset_size in range(1, len(region_ids) + 1)
-            for subset in combinations(region_ids, subset_size)
+            for subset_size in range(1, len(player_region_ids) + 1)
+            for subset in combinations(player_region_ids, subset_size)
         ]
     visible_subsets.insert(0, ())
 
-    region_columns = {region_id: index + 1 for index, region_id in enumerate(region_ids)}
-    pair_offset = 1 + len(region_ids)
-    pair_columns = {
-        pair: pair_offset + index for index, pair in enumerate(region_pairs)
-    }
+    region_columns = (
+        {
+            region_id: index + 1
+            for index, region_id in enumerate(player_region_ids)
+        }
+        if max_order >= 1
+        else {}
+    )
+    pair_offset = 1 + len(region_columns)
+    pair_columns = (
+        {
+            pair: pair_offset + index
+            for index, pair in enumerate(region_subsets.get(2, ()))
+        }
+        if max_order >= 2
+        else {}
+    )
+    triple_offset = pair_offset + len(pair_columns)
+    triple_columns = (
+        {
+            triple: triple_offset + index
+            for index, triple in enumerate(region_subsets.get(3, ()))
+        }
+        if max_order >= 3
+        else {}
+    )
+    n_features = 1 + len(region_columns) + len(pair_columns) + len(triple_columns)
     design_matrix = np.zeros(
-        (len(visible_subsets), 1 + len(region_ids) + len(region_pairs)),
+        (len(visible_subsets), n_features),
         dtype=np.float64,
     )
     target_values = np.empty(len(visible_subsets), dtype=np.float64)
@@ -152,7 +241,11 @@ def calibrate_coefficients(
         for region_id in visible_regions:
             design_matrix[row_index, region_columns[region_id]] = 1.0
         for pair in combinations(visible_regions, 2):
-            design_matrix[row_index, pair_columns[pair]] = 1.0
+            if pair in pair_columns:
+                design_matrix[row_index, pair_columns[pair]] = 1.0
+        for triple in combinations(visible_regions, 3):
+            if triple in triple_columns:
+                design_matrix[row_index, triple_columns[triple]] = 1.0
         target_values[row_index] = compute_mask_similarity(
             image_pil,
             text,
@@ -168,17 +261,25 @@ def calibrate_coefficients(
     )
     intercept = float(coefficients[0])
     phi = coefficients[1:pair_offset].copy()
-    matrix_size = max(n_regioes, max(region_ids))
-    phi_by_region_id = np.zeros(matrix_size, dtype=np.float64)
-    pair_matrix = np.zeros((matrix_size, matrix_size), dtype=np.float64)
-    region_indices = {region_id: index for index, region_id in enumerate(region_ids)}
-    for region_id, region_index in region_indices.items():
-        phi_by_region_id[region_id - 1] = phi[region_index]
+    pair_matrix = np.zeros(
+        (len(player_region_ids), len(player_region_ids)),
+        dtype=np.float64,
+    )
+    region_indices = {
+        region_id: index for index, region_id in enumerate(player_region_ids)
+    }
     for (region_a, region_b), column in pair_columns.items():
         coefficient = coefficients[column] / 2.0
-        index_a = region_a - 1
-        index_b = region_b - 1
+        index_a = region_indices[region_a]
+        index_b = region_indices[region_b]
         pair_matrix[index_a, index_b] = coefficient
         pair_matrix[index_b, index_a] = coefficient
 
-    return intercept, phi_by_region_id, pair_matrix
+    if max_order == 3:
+        triple_effects = {
+            triple: float(coefficients[column])
+            for triple, column in triple_columns.items()
+        }
+        return intercept, phi, pair_matrix, triple_effects
+
+    return intercept, phi, pair_matrix
