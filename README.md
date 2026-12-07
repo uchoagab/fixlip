@@ -2,6 +2,7 @@
 
 # Directional Importance Matrix in VLMs (Extended FIxLIP)
 
+Original paper info:
 [![arXiv](http://img.shields.io/badge/Paper-arxiv.2508.05430-FF6B6B.svg)](https://arxiv.org/abs/2508.05430)
 [![Conference](http://img.shields.io/badge/NeurIPS-2025-FFD93D.svg)](https://neurips.cc/Conferences/2025)
 
@@ -44,32 +45,10 @@ asymmetric. The calibration workflow compares CLIP's measured mask similarity
 ## Course Information
 
 This project was developed for **IN1157 - Sistemas Inteligentes Híbridos
-(Sistemas Multimodais)**, taught by **Professor faos@cin** at **UFPE** in
+(Sistemas Multimodais)**, taught by **Professor Flávio Arthur Oliveira Santos** at **UFPE** in
 **2026.2**.
 
 ## Setup
-
-Create and activate a Python virtual environment:
-
-```bash
-python -m venv .venv
-```
-
-```powershell
-# Windows PowerShell
-.\.venv\Scripts\Activate.ps1
-```
-
-```bash
-# macOS or Linux
-source .venv/bin/activate
-```
-
-Install dependencies with pip:
-
-```bash
-pip install -r requirements.txt
-```
 
 **Dependency manifest note:** this repository currently has no
 `requirements.txt`. The checked-in environment specifications are `env.yml`
