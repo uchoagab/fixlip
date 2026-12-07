@@ -1,3 +1,3 @@
-from .symmetry.perturbation import perturbar_regiao
+from .symmetry.perturbation import inpaint, perturbar_regiao
 
-__all__ = ["perturbar_regiao"]
+__all__ = ["inpaint", "perturbar_regiao"]

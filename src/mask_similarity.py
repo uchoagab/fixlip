@@ -6,8 +6,10 @@ from typing import Mapping, Union
 import numpy as np
 import torch
 from PIL import Image
+from transformers import CLIPModel, CLIPProcessor
 
-from .attribution import _load_clip, _resolve_region_ids
+from .attribution import _get_clip_resources, _resolve_region_ids
+from .perturbation import inpaint
 
 
 def compute_mask_similarity(
@@ -16,8 +18,14 @@ def compute_mask_similarity(
     mask_array: np.ndarray,
     visible_regions: Sequence[int],
     device: Union[str, torch.device] = "cpu",
+    method: str = "inpaint",
+    *,
+    model: CLIPModel | None = None,
+    processor: CLIPProcessor | None = None,
 ) -> float:
-    """Return CLIP similarity, keeping background pixels visible in every coalition."""
+    """Return CLIP similarity after perturbing hidden regions, preserving background."""
+    if method not in {"inpaint", "zero", "mean"}:
+        raise ValueError("method must be 'inpaint', 'zero', or 'mean'")
     device_name = str(device)
     if device_name.startswith("cuda") and not torch.cuda.is_available():
         raise RuntimeError(f"Requested device '{device_name}', but CUDA is unavailable")
@@ -43,16 +51,27 @@ def compute_mask_similarity(
         )
     visible_mask = (mask == 0) | np.isin(mask, selected_region_ids)
     masked_pixels = np.asarray(image).copy()
-    masked_pixels[~visible_mask] = 0
+    hidden_pixels = ~visible_mask
+    if method == "inpaint":
+        masked_pixels = inpaint(masked_pixels, hidden_pixels)
+    elif method == "zero":
+        masked_pixels[hidden_pixels] = 0
+    elif np.any(hidden_pixels):
+        mean_fill = np.mean(masked_pixels, axis=(0, 1)).astype(np.uint8)
+        masked_pixels[hidden_pixels] = mean_fill
     masked_image = Image.fromarray(masked_pixels)
 
-    model, processor = _load_clip(device_name)
-    inputs = processor(images=masked_image, text=text, return_tensors="pt")
+    clip_model, clip_processor = _get_clip_resources(
+        device_name,
+        model=model,
+        processor=processor,
+    )
+    inputs = clip_processor(images=masked_image, text=text, return_tensors="pt")
     inputs = {name: value.to(device_name) for name, value in inputs.items()}
 
     with torch.inference_mode():
-        outputs = model(**inputs)
-        similarity = outputs.logits_per_image[0, 0] / model.logit_scale.exp()
+        outputs = clip_model(**inputs)
+        similarity = outputs.logits_per_image[0, 0] / clip_model.logit_scale.exp()
 
     return float(similarity.item())
 
@@ -134,6 +153,10 @@ def calibrate_coefficients(
     max_order: int = 2,
     *,
     region_ids: Sequence[int] | None = None,
+    method: str = "inpaint",
+    model: CLIPModel | None = None,
+    processor: CLIPProcessor | None = None,
+    similarity_cache: dict[tuple[int, ...], float] | None = None,
 ) -> (
     tuple[float, np.ndarray, np.ndarray]
     | tuple[float, np.ndarray, np.ndarray, dict[tuple[int, int, int], float]]
@@ -145,6 +168,7 @@ def calibrate_coefficients(
     present, and follow region_ids otherwise.
     For max_order 1 or 2, return (intercept, regional effects, pair matrix).
     For max_order 3, append a mapping of unordered region triples to effects.
+    A per-image similarity_cache can reuse measured coalition values across fits.
     """
     if n_regioes is not None and n_regioes < 0:
         raise ValueError("n_regioes must be non-negative")
@@ -246,13 +270,23 @@ def calibrate_coefficients(
         for triple in combinations(visible_regions, 3):
             if triple in triple_columns:
                 design_matrix[row_index, triple_columns[triple]] = 1.0
-        target_values[row_index] = compute_mask_similarity(
-            image_pil,
-            text,
-            mask,
-            visible_regions,
-            device=device,
-        )
+        subset_key = tuple(visible_regions)
+        if similarity_cache is not None and subset_key in similarity_cache:
+            target_values[row_index] = similarity_cache[subset_key]
+        else:
+            target_value = compute_mask_similarity(
+                image_pil,
+                text,
+                mask,
+                visible_regions,
+                device=device,
+                method=method,
+                model=model,
+                processor=processor,
+            )
+            target_values[row_index] = target_value
+            if similarity_cache is not None:
+                similarity_cache[subset_key] = target_value
 
     coefficients, _, _, _ = np.linalg.lstsq(
         design_matrix,

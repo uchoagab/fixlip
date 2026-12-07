@@ -2,15 +2,55 @@ import numpy as np
 from PIL import Image
 
 
+def inpaint(
+    image: np.ndarray,
+    mask: np.ndarray,
+    method: str = "telea",
+    dilate_px: int = 5,
+    radius: int = 7,
+) -> np.ndarray:
+    """Fill a masked image region using OpenCV inpainting."""
+    import cv2
+    from scipy import ndimage
+
+    image_array = np.asarray(image)
+    mask_array = np.asarray(mask, dtype=bool)
+    if image_array.ndim != 3 or image_array.shape[2] != 3:
+        raise ValueError("image must be an RGB array")
+    if image_array.dtype != np.uint8:
+        raise ValueError("image must use uint8 pixel values")
+    if mask_array.shape != image_array.shape[:2]:
+        raise ValueError("mask dimensions must match the image")
+    if method not in {"telea", "ns"}:
+        raise ValueError("method must be 'telea' or 'ns'")
+    if dilate_px < 0:
+        raise ValueError("dilate_px must be non-negative")
+    if radius <= 0:
+        raise ValueError("radius must be positive")
+
+    inpaint_mask = (
+        ndimage.binary_dilation(mask_array, iterations=dilate_px)
+        if dilate_px
+        else mask_array
+    )
+    flag = cv2.INPAINT_TELEA if method == "telea" else cv2.INPAINT_NS
+    return cv2.inpaint(
+        image_array,
+        inpaint_mask.astype(np.uint8) * 255,
+        radius,
+        flag,
+    )
+
+
 def perturbar_regiao(
     image_pil: Image.Image,
     mask_array: np.ndarray,
     region_id: int,
-    method: str = "zero",
+    method: str = "inpaint",
 ) -> Image.Image:
-    """Replace all pixels belonging to a region ID with a black or mean fill."""
-    if method not in {"zero", "mean"}:
-        raise ValueError("method must be 'zero' or 'mean'")
+    """Perturb a region using inpainting, black fill, or global-mean fill."""
+    if method not in {"inpaint", "zero", "mean"}:
+        raise ValueError("method must be 'inpaint', 'zero', or 'mean'")
 
     mask = np.asarray(mask_array)
     if mask.ndim != 2:
@@ -26,12 +66,14 @@ def perturbar_regiao(
     perturbed = np.asarray(image).copy()
     region_pixels = mask == region_id
 
-    if method == "zero":
+    if method == "inpaint":
+        perturbed = inpaint(perturbed, region_pixels)
+    elif method == "zero":
         fill = np.array([0, 0, 0], dtype=np.uint8)
+        perturbed[region_pixels] = fill
     else:
         fill = np.mean(perturbed, axis=(0, 1)).astype(np.uint8)
-
-    perturbed[region_pixels] = fill
+        perturbed[region_pixels] = fill
     return Image.fromarray(perturbed, mode="RGB")
 
 

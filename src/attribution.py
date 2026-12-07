@@ -51,6 +51,18 @@ def _load_clip(device: str) -> tuple[CLIPModel, CLIPProcessor]:
     return model, processor
 
 
+def _get_clip_resources(
+    device: str,
+    model: CLIPModel | None = None,
+    processor: CLIPProcessor | None = None,
+) -> tuple[CLIPModel, CLIPProcessor]:
+    if model is None and processor is None:
+        return _load_clip(device)
+    if model is None or processor is None:
+        raise ValueError("model and processor must be provided together")
+    return model, processor
+
+
 def _reshape_clip_tokens(activation: torch.Tensor) -> torch.Tensor:
     """Convert CLIP's token activations into a CNN-style feature map."""
     if activation.ndim != 3:
@@ -127,6 +139,9 @@ def get_attribution_map(
     image_pil: Image.Image,
     text: str,
     device: Union[str, torch.device] = "cpu",
+    *,
+    model: CLIPModel | None = None,
+    processor: CLIPProcessor | None = None,
 ) -> np.ndarray:
     """Return a smooth ViT Grad-CAM map for an image-text pair."""
     device_name = str(device)
@@ -137,8 +152,12 @@ def get_attribution_map(
         (224, 224),
         resample=Image.Resampling.BILINEAR,
     )
-    model, processor = _load_clip(device_name)
-    inputs = processor(
+    clip_model, clip_processor = _get_clip_resources(
+        device_name,
+        model=model,
+        processor=processor,
+    )
+    inputs = clip_processor(
         images=image,
         text=text,
         return_tensors="pt",
@@ -146,11 +165,11 @@ def get_attribution_map(
     inputs = {name: value.to(device_name) for name, value in inputs.items()}
 
     similarity_model = _CLIPSimilarityModel(
-        model,
+        clip_model,
         inputs["input_ids"],
         inputs.get("attention_mask"),
     )
-    target_layer = model.vision_model.encoder.layers[-1]
+    target_layer = clip_model.vision_model.encoder.layers[-1]
 
     with GradCAM(
         model=similarity_model,
@@ -226,6 +245,8 @@ def calcular_phi_base(
     device: Union[str, torch.device] = "cpu",
     *,
     region_ids: Sequence[int] | None = None,
+    model: CLIPModel | None = None,
+    processor: CLIPProcessor | None = None,
 ) -> np.ndarray:
     """Compute normalized saliency means in the order of the selected region IDs."""
     if n_regioes is not None and n_regioes < 0:
@@ -242,7 +263,13 @@ def calcular_phi_base(
         n_regioes,
         region_ids,
     )
-    attribution_map = get_attribution_map(image_pil, text, device=device)
+    attribution_map = get_attribution_map(
+        image_pil,
+        text,
+        device=device,
+        model=model,
+        processor=processor,
+    )
     phi_base = np.zeros(len(selected_region_ids), dtype=np.float32)
 
     for index, region_id in enumerate(selected_region_ids):

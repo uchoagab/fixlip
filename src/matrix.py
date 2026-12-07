@@ -3,6 +3,7 @@ from typing import Union
 import numpy as np
 import torch
 from PIL import Image
+from transformers import CLIPModel, CLIPProcessor
 
 from .attribution import _resolve_region_ids, calcular_phi_base
 from .perturbation import perturbar_regiao
@@ -16,6 +17,9 @@ def compute_directional_matrix(
     device: Union[str, torch.device] = "cpu",
     *,
     region_ids: tuple[int, ...] | list[int] | None = None,
+    method: str = "inpaint",
+    model: CLIPModel | None = None,
+    processor: CLIPProcessor | None = None,
 ) -> np.ndarray:
     """Compute directional effects in the order of the selected object region IDs."""
     if n_regioes is not None and n_regioes < 0:
@@ -38,6 +42,8 @@ def compute_directional_matrix(
         mask,
         device=device,
         region_ids=selected_region_ids,
+        model=model,
+        processor=processor,
     )
     directional_matrix = np.zeros(
         (len(selected_region_ids), len(selected_region_ids)),
@@ -49,7 +55,7 @@ def compute_directional_matrix(
             image_pil,
             mask,
             region_id=region_id,
-            method="zero",
+            method=method,
         )
         phi_perturbed = calcular_phi_base(
             image_perturbed,
@@ -57,6 +63,8 @@ def compute_directional_matrix(
             mask,
             device=device,
             region_ids=selected_region_ids,
+            model=model,
+            processor=processor,
         )
         directional_matrix[:, column] = phi_base - phi_perturbed
 

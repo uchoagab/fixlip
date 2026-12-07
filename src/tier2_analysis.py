@@ -108,6 +108,7 @@ def prepare_tier2_analysis(
         device=device_name,
         max_order=2,
         region_ids=region_ids,
+        method="inpaint",
     )
     print(f"Caption: {caption}")
     print(f"Region IDs: {list(region_ids)}")
@@ -159,6 +160,7 @@ def compare_higher_orders(analysis: Tier2Analysis) -> dict[int, float]:
             analysis.mask_array,
             subset,
             device=analysis.device,
+            method="inpaint",
         )
         for subset in visible_subsets
     }
@@ -178,6 +180,7 @@ def compare_higher_orders(analysis: Tier2Analysis) -> dict[int, float]:
                 device=analysis.device,
                 max_order=max_order,
                 region_ids=analysis.region_ids,
+                method="inpaint",
             )
             if max_order == 3:
                 (
@@ -452,6 +455,7 @@ def time_proposal(
         n_regioes,
         device=device,
         region_ids=region_ids,
+        method="inpaint",
     )
     calibrate_coefficients(
         image_pil,
@@ -666,6 +670,7 @@ def plot_fixlip_vs_proposal(
         mask_array,
         device=device,
         region_ids=object_region_ids,
+        method="inpaint",
     )
 
     n_image_players = game.n_players_image

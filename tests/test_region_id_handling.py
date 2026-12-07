@@ -7,6 +7,7 @@ import torch
 from PIL import Image
 
 from src import attribution, mask_similarity, matrix, tier2_analysis
+from src.perturbation import perturbar_regiao
 from src.tier2_analysis import _run_fbii_fallback
 
 
@@ -45,6 +46,7 @@ class RegionIdHandlingTests(unittest.TestCase):
             )
         )
         perturbed_ids = []
+        perturbation_methods = []
         with (
             patch.object(
                 matrix,
@@ -55,7 +57,9 @@ class RegionIdHandlingTests(unittest.TestCase):
                 matrix,
                 "perturbar_regiao",
                 side_effect=lambda image, mask, region_id, method: (
-                    perturbed_ids.append(region_id) or image
+                    perturbed_ids.append(region_id)
+                    or perturbation_methods.append(method)
+                    or image
                 ),
             ),
         ):
@@ -67,6 +71,7 @@ class RegionIdHandlingTests(unittest.TestCase):
             )
 
         self.assertEqual(perturbed_ids, [1, 6])
+        self.assertEqual(perturbation_methods, ["inpaint", "inpaint"])
         np.testing.assert_allclose(result, [[0.3, 0.0], [0.0, 0.3]])
 
     def test_mask_similarity_always_preserves_background_pixels(self):
@@ -98,6 +103,7 @@ class RegionIdHandlingTests(unittest.TestCase):
                 "caption",
                 mask,
                 visible_regions=[1],
+                method="zero",
             )
 
         np.testing.assert_array_equal(processor.pixels[0, 0], pixels[0, 0])
@@ -108,7 +114,14 @@ class RegionIdHandlingTests(unittest.TestCase):
     def test_calibration_fits_background_and_sparse_ids(self):
         mask = np.asarray([[0, 1], [6, 6]], dtype=np.int32)
 
-        def fake_similarity(image, text, mask_array, visible_regions, device):
+        def fake_similarity(
+            image,
+            text,
+            mask_array,
+            visible_regions,
+            device,
+            method,
+        ):
             return 0.1 + sum(
                 {1: 0.2, 6: 0.4}.get(region_id, 0.0)
                 for region_id in visible_regions
@@ -133,6 +146,56 @@ class RegionIdHandlingTests(unittest.TestCase):
         self.assertTrue(np.isfinite(pair_matrix).all())
         np.testing.assert_allclose(phi, [0.0, 0.2, 0.4], atol=1e-10)
         np.testing.assert_allclose(pair_matrix[0], 0.0, atol=1e-10)
+
+    def test_region_perturbation_defaults_to_inpainting(self):
+        pixels = np.zeros((40, 40, 3), dtype=np.uint8)
+        pixels[:, :, 0] = np.arange(40, dtype=np.uint8)[None, :] * 5
+        pixels[:, :, 1] = np.arange(40, dtype=np.uint8)[:, None] * 5
+        mask = np.zeros((40, 40), dtype=np.int32)
+        mask[14:26, 14:26] = 1
+
+        result = np.asarray(
+            perturbar_regiao(Image.fromarray(pixels), mask, region_id=1)
+        )
+
+        self.assertEqual(result.shape, pixels.shape)
+        self.assertTrue(np.all(result[14:26, 14:26, :2] != 0))
+
+    def test_mask_similarity_defaults_to_inpainting_hidden_regions(self):
+        class FakeProcessor:
+            def __call__(self, images, text, return_tensors):
+                self.pixels = np.asarray(images).copy()
+                return {}
+
+        class FakeModel:
+            logit_scale = torch.tensor(0.0)
+
+            def __call__(self, **kwargs):
+                return type(
+                    "Output",
+                    (),
+                    {"logits_per_image": torch.tensor([[0.5]])},
+                )()
+
+        processor = FakeProcessor()
+        pixels = np.zeros((20, 20, 3), dtype=np.uint8)
+        pixels[:, :, 0] = np.arange(20, dtype=np.uint8)[None, :] * 10
+        pixels[:, :, 1] = np.arange(20, dtype=np.uint8)[:, None] * 10
+        mask = np.zeros((20, 20), dtype=np.int32)
+        mask[6:14, 6:14] = 1
+        with patch.object(
+            mask_similarity,
+            "_load_clip",
+            return_value=(FakeModel(), processor),
+        ):
+            mask_similarity.compute_mask_similarity(
+                Image.fromarray(pixels),
+                "caption",
+                mask,
+                visible_regions=[],
+            )
+
+        self.assertTrue(np.all(processor.pixels[6:14, 6:14, :2] != 0))
 
     def test_explicit_region_ids_reject_ids_missing_from_mask(self):
         mask = np.zeros((224, 224), dtype=np.int32)
