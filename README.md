@@ -1,167 +1,158 @@
 <div align="center">
-  
-# FIxLIP [NeurIPS 2025] 
+
+# Directional Importance Matrix in VLMs (Extended FIxLIP)
 
 [![arXiv](http://img.shields.io/badge/Paper-arxiv.2508.05430-FF6B6B.svg)](https://arxiv.org/abs/2508.05430)
 [![Conference](http://img.shields.io/badge/NeurIPS-2025-FFD93D.svg)](https://neurips.cc/Conferences/2025)
+
 </div>
 
-This repository is a code supplement to the following [paper](https://openreview.net/forum?id=on22Rx5A4F):
+This repository contains a research extension of FIxLIP, the NeurIPS 2025
+method for explaining image-text similarity in vision-language models. The
+original paper is:
 
-> H. Baniecki, M. Muschalik, F. Fumagalli, B. Hammer, E. Hüllermeier, P. Biecek. **Explaining Similarity in Vision-Language Encoders with Weighted Banzhaf Interactions**. *NeurIPS 2025*
+> H. Baniecki, M. Muschalik, F. Fumagalli, B. Hammer, E. Hüllermeier, and
+> P. Biecek. **Explaining Similarity in Vision-Language Encoders with Weighted
+> Banzhaf Interactions**. *Advances in Neural Information Processing Systems*,
+> 2025.
 
-**TL;DR:** We introduce faithful interaction explanations of CLIP and SigLIP models (FIxLIP), offering a unique, game-theoretic perspective on interpreting image–text similarity predictions.
+**TL;DR:** This project replaces FIxLIP's image-patch masking with semantic
+part masks from PartImageNet++. It measures how perturbing one semantic region
+changes the attribution of another, representing that dependency with a
+directional importance matrix.
 
-**New!** For a faster and more reliable computation, check out our new implementation in [`example_faster.ipynb`](/example_faster.ipynb).
+## Project Goal
 
-[![](assets/poster.png)](assets/poster.pdf)
+FIxLIP treats image-text similarity as a cooperative game and explains it using
+interactions between image patches and text tokens. This extension focuses on
+the image side: PartImageNet++ supplies the semantic part masks, the text
+remains complete, and no segmentation model is used to generate masks.
+
+For semantic regions \(i\) and \(j\), the directional matrix is
+
+\[
+M_{ij} = \phi(i) - \phi(i \mid j\ \mathrm{perturbed}),
+\]
+
+where \(\phi(i)\) is the region attribution and region \(j\) is hidden using
+the configured perturbation method (Telea inpainting by default). Comparing
+\(M_{ij}\) with \(M_{ji}\) tests whether the dependency between two parts is
+asymmetric. The calibration workflow compares CLIP's measured mask similarity
+\(v(M)\) with a fitted prediction \(v'(M)\), and evaluates interaction orders
+1, 2, and 3.
+
+## Course Information
+
+This project was developed for **IN1157 - Sistemas Inteligentes Híbridos
+(Sistemas Multimodais)**, taught by **Professor faos@cin** at **UFPE** in
+**2026.2**.
 
 ## Setup
 
-The original environment for reproducibility:
+Create and activate a Python virtual environment:
 
 ```bash
-conda env create -f env.yml
-conda activate fixlip
+python -m venv .venv
 ```
 
-The new environment with the updated [`shapiq`](https://github.com/mmschlk/shapiq) package allowing faster computation:
+```powershell
+# Windows PowerShell
+.\.venv\Scripts\Activate.ps1
+```
+
+```bash
+# macOS or Linux
+source .venv/bin/activate
+```
+
+Install dependencies with pip:
+
+```bash
+pip install -r requirements.txt
+```
+
+**Dependency manifest note:** this repository currently has no
+`requirements.txt`. The checked-in environment specifications are `env.yml`
+and `env_faster.yml`; for a Conda setup, use one of them:
 
 ```bash
 conda env create -f env_faster.yml
 conda activate fixlip_faster
 ```
 
-## Getting started
+The ImageNet-1K dataset may require Hugging Face access approval and
+authentication. The 50-image dataset builder also downloads the matching
+PartImageNet++ annotations.
 
-Check out the demo for explaining CLIP with FIxLIP in [`example.ipynb`](/example.ipynb).
+## Getting Started
 
-```python
-import src
-import torch
-from PIL import Image
-from transformers import CLIPProcessor, CLIPModel
-# load model
-model = CLIPModel.from_pretrained("openai/clip-vit-base-patch32")
-model.to('cuda')
-processor = CLIPProcessor.from_pretrained("openai/clip-vit-base-patch32")
-# load data
-input_text = "black dog next to a yellow hydrant"
-input_image = Image.open("assets/dog_and_hydrant.png")
-# define game
-game = src.game_huggingface.VisionLanguageGame(
-    model=model,
-    processor=processor,
-    input_image=input_image,
-    input_text=input_text,
-    batch_size=64
-)
-# define approximator
-fixlip = src.fixlip.FIxLIP(
-    n_players_text=game.n_players_text,
-    n_players_image=game.n_players_image, 
-    max_order=2,
-    p=0.5, # weight
-    mode="banzhaf",
-    random_state=0
-)
-# compute explanation
-interaction_values = fixlip.approximate_crossmodal(
-    game=game, 
-    budget_text=2**6
-    budget_image=2**13,
-)
-print(interaction_values)
-# visualize explanation
-text_tokens, input_image_denormalized = ...
-src.plot.plot_image_and_text_together(
-    iv=interaction_values,
-    text=text_tokens,
-    img=input_image_denormalized,
-    image_players=list(range(game.n_players_image)),
-    plot_interactions=True,
-    ...
-)
+Open the notebooks under `notebooks/` and run their cells in order:
+
+1. [`Tier1.ipynb`](notebooks/Tier1.ipynb) walks through semantic-region
+   alignment, region perturbation, attribution, directional matrix
+   calculation, mask similarity, and least-squares calibration.
+2. [`Tier2_Analysis.ipynb`](notebooks/Tier2_Analysis.ipynb) runs the
+   higher-order, background, timing, robustness, and qualitative analyses.
+   The shapiq `RegressionFBII` path is a fallback approximation, not the
+   paper's exact ProxySHAP implementation.
+3. [`Final_Test_50.ipynb`](notebooks/Final_Test_50.ipynb) runs batch metrics
+   and plots for the 50-image sample. Build the matched sample first:
+
+   ```bash
+   python src/build_dataset.py
+   ```
+
+   The builder scans ImageNet-1K parquet shards in order and writes matched
+   images, per-image PartImageNet++ COCO masks, and captions under
+   `data/sample_50/`. The notebook reads the captions and writes batch results
+   to `results/batch_50_results.csv`.
+
+The core model used in the semantic-region workflow is
+`openai/clip-vit-base-patch32`.
+
+## Project Structure
+
+```text
+.
+├── src/
+│   ├── attribution.py          # Region attribution and CLIP loading
+│   ├── batch_runner.py         # Per-image metrics and CSV output
+│   ├── build_dataset.py        # Build the matched 50-image sample
+│   ├── mask_similarity.py      # CLIP mask values and calibration
+│   ├── matrix.py               # Directional region matrix
+│   ├── perturbation.py         # Region perturbation interface
+│   ├── tier2_analysis.py       # Tier 2 analyses and plots
+│   └── symmetry/               # Image/mask data utilities
+├── notebooks/
+│   ├── example.ipynb
+│   ├── example_faster.ipynb
+│   ├── semantic_fixlip.ipynb
+│   ├── Tier1.ipynb
+│   ├── Tier2_Analysis.ipynb
+│   └── Final_Test_50.ipynb
+├── data/                       # Local datasets and generated samples
+├── results/                    # Generated CSVs, plots, and experiment outputs
+├── tests/                      # Focused tests for region handling
+├── analysis/                   # FIxLIP evaluation examples
+├── experiments/                # FIxLIP experiment scripts
+├── exclip/                     # exCLIP comparison code
+├── gradeclip/                  # Grad-ECLIP comparison code
+├── assets/                     # Paper and example assets
+├── env.yml
+└── env_faster.yml
 ```
-
-[![](assets/figure1.png)](https://openreview.net/forum?id=on22Rx5A4F)
-
-
-## Faster and more reliable FIxLIP approximation
-
-Check out the demo for explaining CLIP with FIxLIP via [ProxySHAP](https://arxiv.org/abs/2605.22738) in [`example_faster.ipynb`](/example_faster.ipynb).
-
-```python
-import src
-import torch
-from PIL import Image
-from transformers import AutoProcessor, AutoModel
-# load model
-model = AutoModel.from_pretrained("google/siglip2-base-patch32-256")
-model.to('cuda')
-processor = AutoProcessor.from_pretrained("google/siglip2-base-patch32-256")
-# load data
-input_text = "a giraffe drinking water from a river"
-input_image = Image.open("assets/giraffe_drinking.jpg")
-# define game
-game = src.game_huggingface.VisionLanguageGame(
-    model=model,
-    processor=processor,
-    input_image=input_image,
-    input_text=input_text,
-    batch_size=64
-)
-# define approximator
-fixlip = src.fixlip.FIxLIP(
-    n_players_text=game.n_players_text, 
-    n_players_image=game.n_players_image,
-    random_state=0
-)
-# compute explanation
-interaction_values = fixlip.approximate_crossmodal(
-    game=game, 
-    budget_text=2**5,
-    budget_image=2**13,
-    approximation_type="proxyshap" # new!
-)
-print(interaction_values)
-# visualize explanation
-text_tokens, input_image_denormalized = ...
-clique = {77, 78, 91, 105, 197, 198}
-_ = src.plot.plot_interaction_subset(
-    iv=interaction_values,
-    clique=clique,
-    image_players=list(range(game.n_players_image)),
-    img=input_image_denormalized,
-    text=text_tokens,
-    ...
-)
-```
-
-[![](assets/figure_poster.png)](https://openreview.net/forum?id=on22Rx5A4F)
-
-## Running experiments
-
-* `src` - main code base with the FIxLIP implementation
-* `data` - code for processing datasets
-* `experiments` - code for running experiments
-* `results` - experimental results
-* `analysis` - analyze and visualize the results
-* `gradeclip` - code and experiments with Grad-ECLIP
-* `exclip` - code and experiments with exCLIP
-
-[![](assets/figure2.png)](https://openreview.net/forum?id=on22Rx5A4F)
 
 ## Citation
 
-If you use the code in your research, please cite:
+If you use this project, please cite the original FIxLIP paper:
 
 ```bibtex
 @inproceedings{baniecki2025explaining,
-    title     = {Explaining Similarity in Vision-Language Encoders 
+    title     = {Explaining Similarity in Vision-Language Encoders
                  with Weighted Banzhaf Interactions},
-    author    = {Hubert Baniecki and Maximilian Muschalik and Fabian Fumagalli and 
-                 Barbara Hammer and Eyke H{\"u}llermeier and Przemyslaw Biecek},
+    author    = {Hubert Baniecki and Maximilian Muschalik and Fabian Fumagalli
+                 and Barbara Hammer and Eyke H{\"u}llermeier and
+                 Przemyslaw Biecek},
     booktitle = {Advances in Neural Information Processing Systems},
     year      = {2025},
     url       = {https://openreview.net/forum?id=on22Rx5A4F}
@@ -170,9 +161,7 @@ If you use the code in your research, please cite:
 
 ## Acknowledgements
 
-FIxLIP is powered by [`shapiq`](https://github.com/mmschlk/shapiq). See also [Grad-ECLIP](https://openreview.net/forum?id=WT4X3QYopC) and [exCLIP](https://openreview.net/forum?id=HUUL19U7HP).
-
-
-This work was financially supported by the state budget within the Polish Ministry of Science and Higher Education program "Pearls of Science" project number PN/01/0087/2022.
-
-<img src="assets/logo.png" width="250px">
+This research extension builds on FIxLIP and uses
+[`shapiq`](https://github.com/mmschlk/shapiq) for interaction-value
+approximation. PartImageNet++ provides the semantic part masks used in the
+image-region workflow.
